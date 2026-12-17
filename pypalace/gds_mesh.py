@@ -115,21 +115,17 @@ def _use_curve_size_halo(
     geom: Any,
     chip: Polygon,
     tol: float,
-    *,
-    is_gap: bool = False,
 ) -> bool:
     """Whether a fine surface should get a curve ``ThresholdField`` halo.
 
-    Metals: yes (feature edges bleed fine size into the volume).
-    GapMap surfaces: no — trench walls already get a halo from facing metal
-    edges; a second gap-curve field over-refines the dielectric rim and often
-    hurts Palace/MFEM κ.
+    Metals and GapMap surfaces: yes — ``refinement_radius`` bleeds fine size
+    into the volume from feature / trench edges. Gap curves matter because
+    ``ground_plane`` skips the halo (domain perimeter); without gap fields the
+    ground-side CPW wall would not grade with ``refinement_radius``.
     Domain-perimeter owners (``ground_plane``, ``far_field``, or any surface
     whose outer ring hugs the chip bbox — typical after ``clip=``): no.
     Face ``ConstantInField`` still applies either way.
     """
-    if is_gap:
-        return False
     if name in _DOMAIN_PERIMETER_SURFACE_NAMES:
         return False
     if geom is not None and _owns_domain_perimeter(geom, chip, tol):
@@ -1280,13 +1276,13 @@ def mesh_polygons(
     refinement radius, ``airbox_height_below``) are always in **µm**.
     ``mesh_scale`` only multiplies polygon coordinates into mesh units.
 
-    Fine metal ``custom_surface_mesh`` / default surface sizes get a curve
-    ``ThresholdField`` halo into the volume out to ``refinement_radius``.
-    GapMap surfaces and domain-perimeter surfaces (``ground_plane``,
+    Fine metal / GapMap ``custom_surface_mesh`` (or default surface) sizes
+    get a curve ``ThresholdField`` halo into the volume out to
+    ``refinement_radius``. Domain-perimeter surfaces (``ground_plane``,
     ``far_field``, or any surface whose outer ring hugs the chip bbox —
-    typical after ``clip=``) keep face ``ConstantInField`` only: gap-curve
-    halos duplicate metal trench-wall refinement and inflate κ; fine ground
-    must not rim the whole domain edge.
+    typical after ``clip=``) keep face ``ConstantInField`` only so a fine
+    ground does not rim the whole domain edge. Gap curves still get the
+    halo — with ground skipping it, they carry ground-side trench grading.
 
     ``gap_polygons``, when given, replaces the usual
     ``enumerate_gap_pieces(polygons)`` derivation (used for QM etch
@@ -1707,14 +1703,13 @@ def mesh_polygons(
         )
 
     # SurfaceMap metals and named gap_map surfaces share face ConstantInField.
-    # Curve ThresholdField (edge → volume halo) is for metal feature edges
-    # only. Skip it for:
-    # - GapMap surfaces (trench walls already get a halo from facing metals;
-    #   a second gap-curve field over-refines the dielectric rim / κ),
-    # - domain-perimeter surfaces (ground_plane / far_field, or any surface
-    #   whose outer ring hugs the chip after clip=).
+    # Curve ThresholdField (edge → volume halo) applies to metals *and* gaps
+    # so refinement_radius grades around trench walls. Skip only domain-
+    # perimeter surfaces (ground_plane / far_field, or any surface whose outer
+    # ring hugs the chip after clip=) — those would rim the whole domain edge.
+    # Gaps keep the halo: ground skips it, so gap curves own the ground-side
+    # CPW wall grading.
     resolution_specs: dict[str, list] = {}
-    gap_name_set = set(ordered_gap_names)
     for name in list(ordered_names) + list(ordered_gap_names):
         size = float(custom_surface_mesh.get(name, surface_mesh_size))
         specs = [ConstantInField(apply_to="surfaces", resolution=size)]
@@ -1724,9 +1719,7 @@ def mesh_polygons(
         if (
             h_refine > 0
             and size < h_vol
-            and _use_curve_size_halo(
-                name, geom, chip, snap, is_gap=name in gap_name_set
-            )
+            and _use_curve_size_halo(name, geom, chip, snap)
         ):
             specs.append(
                 ThresholdField(
