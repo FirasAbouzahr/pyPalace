@@ -118,10 +118,10 @@ def _use_curve_size_halo(
 ) -> bool:
     """Whether a fine surface should get a curve ``ThresholdField`` halo.
 
-    Metals and GapMap surfaces: yes — ``refinement_radius`` bleeds fine size
-    into the volume from feature / trench edges. Gap curves matter because
+    Metals and GapMap surfaces: yes — edge grading bleeds fine size into the
+    volume from feature / trench edges. Gap curves matter because
     ``ground_plane`` skips the halo (domain perimeter); without gap fields the
-    ground-side CPW wall would not grade with ``refinement_radius``.
+    ground-side CPW wall would not grade.
     Domain-perimeter owners (``ground_plane``, ``far_field``, or any surface
     whose outer ring hugs the chip bbox — typical after ``clip=``): no.
     Face ``ConstantInField`` still applies either way.
@@ -131,6 +131,65 @@ def _use_curve_size_halo(
     if geom is not None and _owns_domain_perimeter(geom, chip, tol):
         return False
     return True
+
+
+# Smooth radial grade dh/dr used when ``refinement_radius`` is omitted.
+# DistMax = (h_vol - h_min) / slope, matching the EPR edge-graded recipe.
+_DEFAULT_GRADING_SLOPE = 0.30
+_CORNER_SIZE_FACTOR = 0.65
+_QUALITY_KAPPA_MAX = 50.0
+_QUALITY_KAPPA_P99 = 8.0
+
+
+def _halo_distmax(
+    h_min: float,
+    h_vol: float,
+    grading_slope: float,
+    refinement_radius: float | None,
+) -> float:
+    """Distance over which a size field grows from ``h_min`` to ``h_vol``.
+
+    Explicit ``refinement_radius`` wins (legacy DistMax). Otherwise use the
+    slope: a gentler grade than the old fixed 150 µm default when the size
+    jump is large.
+    """
+    if refinement_radius is not None:
+        return float(refinement_radius)
+    slope = float(grading_slope)
+    if slope <= 0.0:
+        raise ValueError("grading_slope must be > 0")
+    return max(float(h_min), (float(h_vol) - float(h_min)) / slope)
+
+
+def _report_mesh_quality(mesh_path: str | Path, *, quality_gate: bool) -> None:
+    """Print Palace/MFEM κ summary; optionally fail the quality gate."""
+    from .meshing import Mesh
+
+    summary = Mesh.mesh_quality(mesh_path)
+    row = summary.iloc[0]
+    kappa_max = float(row["kappa_max"])
+    kappa_p99 = float(row["kappa_p99"])
+    print(
+        "mesh quality: n_tets={:.0f}  kappa p50/p99/max = {:.2f}/{:.2f}/{:.1f}  "
+        "h_min/h_max = {:.3g}/{:.3g}".format(
+            float(row["n_tets"]),
+            float(row["kappa_p50"]),
+            kappa_p99,
+            kappa_max,
+            float(row["h_min"]),
+            float(row["h_max"]),
+        )
+    )
+    failed = kappa_max >= _QUALITY_KAPPA_MAX or kappa_p99 >= _QUALITY_KAPPA_P99
+    if failed:
+        msg = (
+            "mesh quality gate: kappa_max={:.1f} (limit {:.0f}), "
+            "kappa_p99={:.2f} (limit {:.0f}). "
+            "Inspect worst tets with Mesh.mesh_quality(..., return_elements=True)."
+        ).format(kappa_max, _QUALITY_KAPPA_MAX, kappa_p99, _QUALITY_KAPPA_P99)
+        if quality_gate:
+            raise RuntimeError(msg)
+        print("warning: " + msg)
 
 
 def _flatten_polygons(geom) -> list[Polygon]:
@@ -1231,7 +1290,9 @@ _MESH_DEFAULTS_UM: dict[str, float] = {
     "margin": 0.0,  # domain flush to metals; use clip=(x1,y1,x2,y2) to shrink ROI
     "volume_mesh_size": 250.0,
     "surface_mesh_size": 20.0,
+    # Legacy fixed DistMax. Omitted ``refinement_radius`` now uses grading_slope.
     "refinement_radius": 150.0,
+    "grading_slope": _DEFAULT_GRADING_SLOPE,
 }
 
 # Back-compat alias (older imports / docs).
@@ -1253,6 +1314,8 @@ def mesh_polygons(
     surface_mesh_size: float | None = None,
     custom_surface_mesh: dict[str, float] | None = None,
     refinement_radius: float | None = None,
+    grading_slope: float | None = None,
+    quality_gate: bool = False,
     mesh_scale: float = 1.0,
     farfield_attr: int | str = "auto",
     substrate_attr: int | str = "auto",
@@ -1277,12 +1340,17 @@ def mesh_polygons(
     ``mesh_scale`` only multiplies polygon coordinates into mesh units.
 
     Fine metal / GapMap ``custom_surface_mesh`` (or default surface) sizes
-    get a curve ``ThresholdField`` halo into the volume out to
-    ``refinement_radius``. Domain-perimeter surfaces (``ground_plane``,
-    ``far_field``, or any surface whose outer ring hugs the chip bbox —
-    typical after ``clip=``) keep face ``ConstantInField`` only so a fine
-    ground does not rim the whole domain edge. Gap curves still get the
-    halo — with ground skipping it, they carry ground-side trench grading.
+    get a curve ``ThresholdField`` halo plus a sharper corner point field.
+    Omitted ``refinement_radius`` grades with ``grading_slope`` (default
+    0.30): ``DistMax = (h_vol - h_min) / slope``. Pass ``refinement_radius``
+    to pin the old fixed DistMax. Domain-perimeter surfaces
+    (``ground_plane``, ``far_field``, or any surface whose outer ring hugs
+    the chip bbox — typical after ``clip=``) keep face ``ConstantInField``
+    only so a fine ground does not rim the whole domain edge. Gap curves
+    still get the halo — with ground skipping it, they carry ground-side
+    trench grading. After meshing, Palace/MFEM κ is printed; set
+    ``quality_gate=True`` to raise when ``kappa_max >= 50`` or
+    ``kappa_p99 >= 8``.
 
     ``gap_polygons``, when given, replaces the usual
     ``enumerate_gap_pieces(polygons)`` derivation (used for QM etch
@@ -1319,7 +1387,15 @@ def mesh_polygons(
     margin = _default_um("margin", margin)
     volume_mesh_size = _default_um("volume_mesh_size", volume_mesh_size)
     surface_mesh_size = _default_um("surface_mesh_size", surface_mesh_size)
-    refinement_radius = _default_um("refinement_radius", refinement_radius)
+    # None → slope-based DistMax. Explicit value keeps the legacy fixed radius.
+    if refinement_radius is not None:
+        refinement_radius = float(refinement_radius)
+    if grading_slope is None:
+        grading_slope = float(_MESH_DEFAULTS_UM["grading_slope"])
+    else:
+        grading_slope = float(grading_slope)
+    if refinement_radius is None and grading_slope <= 0.0:
+        raise ValueError("grading_slope must be > 0 when refinement_radius is omitted")
     airbox_height_below = float(airbox_height_below)
 
     if margin_x is None:
@@ -1459,7 +1535,7 @@ def mesh_polygons(
     z_air_below = z_sub - float(airbox_height_below)
     h_vol = float(volume_mesh_size)
     h_surf = float(surface_mesh_size)
-    h_refine = float(refinement_radius)
+    h_refine_fixed = None if refinement_radius is None else float(refinement_radius)
 
     # Guard against accidentally tiny sizes (e.g. old mm values like 0.02
     # passed as if they were µm) which request billions of elements.
@@ -1703,12 +1779,11 @@ def mesh_polygons(
         )
 
     # SurfaceMap metals and named gap_map surfaces share face ConstantInField.
-    # Curve ThresholdField (edge → volume halo) applies to metals *and* gaps
-    # so refinement_radius grades around trench walls. Skip only domain-
-    # perimeter surfaces (ground_plane / far_field, or any surface whose outer
-    # ring hugs the chip after clip=) — those would rim the whole domain edge.
-    # Gaps keep the halo: ground skips it, so gap curves own the ground-side
-    # CPW wall grading.
+    # Curve + corner ThresholdFields grade metals *and* gaps into the volume.
+    # Skip only domain-perimeter surfaces (ground_plane / far_field, or any
+    # surface whose outer ring hugs the chip after clip=) — those would rim
+    # the whole domain edge. Gaps keep the halo: ground skips it, so gap
+    # curves own the ground-side CPW wall grading.
     resolution_specs: dict[str, list] = {}
     for name in list(ordered_names) + list(ordered_gap_names):
         size = float(custom_surface_mesh.get(name, surface_mesh_size))
@@ -1716,20 +1791,37 @@ def mesh_polygons(
         geom = name_geoms.get(name)
         if geom is None:
             geom = gap_geoms.get(name)
-        if (
-            h_refine > 0
-            and size < h_vol
-            and _use_curve_size_halo(name, geom, chip, snap)
-        ):
-            specs.append(
-                ThresholdField(
-                    apply_to="curves",
-                    sizemin=size,
-                    sizemax=h_vol,
-                    distmin=0.0,
-                    distmax=h_refine,
+        halo_on = size < h_vol and _use_curve_size_halo(name, geom, chip, snap)
+        if halo_on and (h_refine_fixed is None or h_refine_fixed > 0):
+            distmax = _halo_distmax(size, h_vol, grading_slope, h_refine_fixed)
+            if distmax > 0:
+                specs.append(
+                    ThresholdField(
+                        apply_to="curves",
+                        sizemin=size,
+                        sizemax=h_vol,
+                        distmin=0.0,
+                        distmax=distmax,
+                    )
                 )
-            )
+                # Extra-fine size at CAD vertices (90° singularities). Chord
+                # endpoints on smooth arcs also get this field; h_corner stays
+                # close to the edge size so the cost stays modest.
+                h_corner = float(_CORNER_SIZE_FACTOR) * size
+                if h_corner < h_vol:
+                    corner_dist = _halo_distmax(
+                        h_corner, h_vol, grading_slope, h_refine_fixed
+                    )
+                    if corner_dist > 0:
+                        specs.append(
+                            ThresholdField(
+                                apply_to="points",
+                                sizemin=h_corner,
+                                sizemax=h_vol,
+                                distmin=0.0,
+                                distmax=corner_dist,
+                            )
+                        )
         resolution_specs[name] = specs
 
     try:
@@ -1768,6 +1860,8 @@ def mesh_polygons(
         gap_geoms=gap_geoms if gap_geoms else None,
     )
 
+    _report_mesh_quality(output_path, quality_gate=bool(quality_gate))
+
     mesh_attributes = Mesh.get_mesh_attributes(str(output_path))
     return mesh_attributes.sort_values("ID")
 
@@ -1790,6 +1884,8 @@ def mesh_gds(
     surface_mesh_size: float | None = None,
     custom_surface_mesh: dict[str, float] | None = None,
     refinement_radius: float | None = None,
+    grading_slope: float | None = None,
+    quality_gate: bool = False,
     mesh_scale: float = 1.0,
     farfield_attr: int | str = "auto",
     substrate_attr: int | str = "auto",
@@ -1846,6 +1942,8 @@ def mesh_gds(
         surface_mesh_size=surface_mesh_size,
         custom_surface_mesh=custom_surface_mesh,
         refinement_radius=refinement_radius,
+        grading_slope=grading_slope,
+        quality_gate=quality_gate,
         mesh_scale=mesh_scale,
         farfield_attr=farfield_attr,
         substrate_attr=substrate_attr,
