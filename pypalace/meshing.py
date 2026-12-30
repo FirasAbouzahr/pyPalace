@@ -910,6 +910,8 @@ class Mesh:
         surface_mesh_size: float | None = None,
         custom_surface_mesh: dict[str, float] | None = None,
         refinement_radius: float | None = None,
+        grading_slope: float | None = None,
+        quality_gate: bool = False,
         mesh_scale: float = 1.0,
         farfield_attr: int | str = "auto",
         substrate_attr: int | str = "auto",
@@ -971,17 +973,25 @@ class Mesh:
         custom_surface_mesh : dict, optional
             Per-name surface size overrides (SurfaceMap and GapMap names)
             in **µm**. Fine metal / gap sizes also drive a curve→volume
-            halo out to ``refinement_radius``. Domain-perimeter surfaces
+            halo and a sharper corner point field. Domain-perimeter surfaces
             (``ground_plane``, ``far_field``, or any surface whose outer
             ring hugs the chip after ``clip=``) get face sizing only so a
             fine ground does not rim the whole domain edge. GapMap curves
             still get the halo (ground skips it, so gaps grade the
             ground-side trench wall).
         refinement_radius :
-            Distance over which metal / gap surface sizing grows to
-            ``volume_mesh_size``, in **µm**. Omitted → 150. Not applied as
-            a curve halo on domain-perimeter surfaces (see
+            Optional fixed DistMax in **µm** for the edge/corner halo.
+            Omitted → grade with ``grading_slope``:
+            ``DistMax = (volume_mesh_size - h_min) / grading_slope``.
+            Not applied on domain-perimeter surfaces (see
             ``custom_surface_mesh``).
+        grading_slope :
+            Radial grade ``dh/dr`` when ``refinement_radius`` is omitted.
+            Default ``0.30``.
+        quality_gate :
+            If True, raise when post-mesh ``kappa_max >= 50`` or
+            ``kappa_p99 >= 8``. Default False still prints the κ summary
+            and warns on failure.
         mesh_scale :
             Multiplies GDS coordinates into mesh units (µm). Default ``1``
             for µm GDS (Palace ``L0 = 1e-6``). Use ``0.001`` for nm GDS;
@@ -1030,6 +1040,8 @@ class Mesh:
             surface_mesh_size=surface_mesh_size,
             custom_surface_mesh=custom_surface_mesh,
             refinement_radius=refinement_radius,
+            grading_slope=grading_slope,
+            quality_gate=quality_gate,
             mesh_scale=mesh_scale,
             farfield_attr=farfield_attr,
             substrate_attr=substrate_attr,
@@ -1948,7 +1960,9 @@ class Mesh:
         volume_mesh_size: float = 250.0,
         surface_mesh_size: float = 20.0,
         custom_surface_mesh: dict[str | tuple[int | str, str], float] | None = None,
-        refinement_radius: float = 150.0,
+        refinement_radius: float | None = None,
+        grading_slope: float | None = None,
+        quality_gate: bool = False,
         mesh_scale: float = 1000.0,
         ground_plane_attr: int | str = "auto",
         farfield_attr: int | str = "auto",
@@ -2028,8 +2042,15 @@ class Mesh:
             refinement field (bulk sizing uses ``volume_mesh_size`` away from
             circuit metals). Unlisted surfaces use ``surface_mesh_size``.
         refinement_radius:
-            Distance in **µm** over which the background field grows from the
-            local surface mesh size to ``volume_mesh_size``. Default 150.
+            Optional fixed DistMax in **µm**. MeshWell backend: omitted →
+            grade with ``grading_slope`` (default 0.30). Legacy Gmsh backend:
+            omitted → 150.
+        grading_slope:
+            MeshWell backend only. Radial grade ``dh/dr`` when
+            ``refinement_radius`` is omitted. Default 0.30.
+        quality_gate:
+            MeshWell backend only. If True, raise when post-mesh
+            ``kappa_max >= 50`` or ``kappa_p99 >= 8``.
         mesh_scale:
             Multiplies design coordinates into mesh units (µm). Default
             ``1000`` for mm Quantum Metal designs with Palace ``L0 = 1e-6``.
@@ -2071,6 +2092,8 @@ class Mesh:
                 surface_mesh_size=surface_mesh_size,
                 custom_surface_mesh=custom_surface_mesh,
                 refinement_radius=refinement_radius,
+                grading_slope=grading_slope,
+                quality_gate=quality_gate,
                 mesh_scale=mesh_scale,
                 ground_plane_attr=ground_plane_attr,
                 farfield_attr=farfield_attr,
@@ -2184,7 +2207,7 @@ class Mesh:
         margin_y = float(margin_y)
         volume_mesh_size = float(volume_mesh_size)
         surface_mesh_size = float(surface_mesh_size)
-        refinement_radius = float(refinement_radius)
+        refinement_radius = 150.0 if refinement_radius is None else float(refinement_radius)
         custom_surface_mesh = {
             key: float(value) for key, value in custom_surface_mesh.items()
         }
