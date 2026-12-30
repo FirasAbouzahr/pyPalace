@@ -972,8 +972,10 @@ class Mesh:
             Bulk / metal-surface mesh targets in **µm**. Omitted → 250 / 20.
         custom_surface_mesh : dict, optional
             Per-name surface size overrides (SurfaceMap and GapMap names)
-            in **µm**. Fine metal / gap sizes also drive a curve→volume
-            halo and a sharper corner point field. Domain-perimeter surfaces
+            in **µm**. Fine metal / gap faces stay uniform at that size.
+            The same size grades into the volume from the face edges and
+            from the face itself, plus a sharper corner point field.
+            Domain-perimeter surfaces
             (``ground_plane``, ``far_field``, or any surface whose outer
             ring hugs the chip after ``clip=``) get face sizing only so a
             fine ground does not rim the whole domain edge. GapMap curves
