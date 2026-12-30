@@ -1340,7 +1340,10 @@ def mesh_polygons(
     ``mesh_scale`` only multiplies polygon coordinates into mesh units.
 
     Fine metal / GapMap ``custom_surface_mesh`` (or default surface) sizes
-    get a curve ``ThresholdField`` halo plus a sharper corner point field.
+    stay uniform on the face (``ConstantInField``) and grade into the
+    volume from both the face edges and the face itself, plus a sharper
+    corner point field. The face-distance grade keeps the volume just
+    under a wide fine face from coarsening while the face stays fine.
     Omitted ``refinement_radius`` grades with ``grading_slope`` (default
     0.30): ``DistMax = (h_vol - h_min) / slope``. Pass ``refinement_radius``
     to pin the old fixed DistMax. Domain-perimeter surfaces
@@ -1778,8 +1781,10 @@ def mesh_polygons(
             )
         )
 
-    # SurfaceMap metals and named gap_map surfaces share face ConstantInField.
-    # Curve + corner ThresholdFields grade metals *and* gaps into the volume.
+    # SurfaceMap metals and named gap_map surfaces stay uniform on the face.
+    # Curve, face, and corner ThresholdFields grade metals *and* gaps into
+    # the volume. The face field measures distance from the surface, so the
+    # volume under a wide fine face cannot coarsen while the face stays fine.
     # Skip only domain-perimeter surfaces (ground_plane / far_field, or any
     # surface whose outer ring hugs the chip after clip=) — those would rim
     # the whole domain edge. Gaps keep the halo: ground skips it, so gap
@@ -1798,6 +1803,18 @@ def mesh_polygons(
                 specs.append(
                     ThresholdField(
                         apply_to="curves",
+                        sizemin=size,
+                        sizemax=h_vol,
+                        distmin=0.0,
+                        distmax=distmax,
+                    )
+                )
+                # Distance from the face, not only from its edges. A wide
+                # fine face otherwise sits on volume tets that have already
+                # grown toward h_vol at the face center.
+                specs.append(
+                    ThresholdField(
+                        apply_to="surfaces",
                         sizemin=size,
                         sizemax=h_vol,
                         distmin=0.0,
